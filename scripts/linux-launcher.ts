@@ -15,7 +15,40 @@ async function isRunning(): Promise<boolean> {
     return false;
   }
 }
-function openBrowser() {
+function openAppWindow() {
+  if (process.env.VYLINE_OPEN_IN_BROWSER === "1") {
+    Bun.spawn(["xdg-open", url], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    return;
+  }
+
+  const omarchyWebapp = Bun.which("omarchy-launch-webapp");
+  if (omarchyWebapp) {
+    Bun.spawn([omarchyWebapp, url], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    return;
+  }
+
+  const chromiumBrowsers = [
+    "google-chrome-stable",
+    "google-chrome",
+    "chromium",
+    "chromium-browser",
+    "brave",
+    "brave-browser",
+    "vivaldi",
+    "microsoft-edge",
+  ];
+  for (const candidate of chromiumBrowsers) {
+    const browserPath = Bun.which(candidate);
+    if (browserPath) {
+      Bun.spawn([browserPath, `--app=${url}`], {
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      return;
+    }
+  }
+
   Bun.spawn(["xdg-open", url], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
 }
 await mkdir(dataRoot, { recursive: true });
@@ -46,6 +79,6 @@ if (!(await isRunning())) {
     if (attempt === 59) throw new Error("Vyline backend did not start");
     await Bun.sleep(250);
   }
-  openBrowser();
+  openAppWindow();
   await child.exited;
-} else openBrowser();
+} else openAppWindow();

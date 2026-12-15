@@ -8,11 +8,21 @@ const root = resolve(import.meta.dir, "..");
 const { version } = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as {
   version: string;
 };
+function resolveArch(): "x64" | "arm64" {
+  const arg = process.argv.find((a) => a.startsWith("--arch="))?.slice("--arch=".length);
+  const raw = arg ?? process.env.VYLINE_LINUX_ARCH ?? process.arch;
+  if (raw === "arm64" || raw === "aarch64") return "arm64";
+  if (raw === "x64" || raw === "x86_64" || raw === "amd64") return "x64";
+  throw new Error(`Unsupported Linux architecture: ${raw}`);
+}
+
+const arch = resolveArch();
+const bunTarget = `bun-linux-${arch}`;
 const outputParent = join(root, "dist");
 const releaseDir = join(outputParent, "linux");
 const stagingDir = join(outputParent, `linux-staging-${randomUUID()}`);
 const previousDir = join(outputParent, "linux.previous");
-const packageName = `Vyline-linux-x64-${version}`;
+const packageName = `Vyline-linux-${arch}-${version}`;
 const packageDir = join(stagingDir, packageName);
 const webDir = join(packageDir, "web");
 let previousMoved = false;
@@ -62,7 +72,7 @@ try {
   if (!existsSync(packagedFallback) || Bun.file(packagedFallback).size === 0)
     throw new Error("Linux package is missing the required desktop profile fallback file");
 
-  const args = ["build", "--compile", "--minify", "--target=bun-linux-x64", "--outfile"];
+  const args = ["build", "--compile", "--minify", `--target=${bunTarget}`, "--outfile"];
   run("bun", [
     ...args,
     join(packageDir, "VylineBackend"),

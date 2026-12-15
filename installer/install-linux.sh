@@ -50,6 +50,7 @@ Icon=$PREFIX/icon.png
 Terminal=false
 Type=Application
 Categories=Network;Chat;
+StartupWMClass=chrome-127.0.0.1__-Default
 EOF
 mv -f -- "$DESKTOP_TMP" "$DESKTOP_DIR/vyline.desktop"
 
