@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { calculateVisibleRange } from "./useVirtualList.js";
 import { adjustScrollTopForAnchor, isAtScrollEnd } from "./virtualScrollAnchor.js";
 
 test("keeps the anchored row at the same viewport position when rows above it change height", () => {
@@ -25,4 +26,14 @@ test("recognizes a reader at the bottom before asynchronous row measurements", (
   expect(isAtScrollEnd(2000, 600, 1400)).toBe(true);
   expect(isAtScrollEnd(2000, 600, 1397)).toBe(false);
   expect(isAtScrollEnd(2000, 600, 1399)).toBe(true);
+});
+
+test("keeps a tall message mounted while its bottom half is still visible in the viewport", () => {
+  // Row 1 is a 2400px tall message spanning y=100..2500.
+  // When scrollTop=1400 and overscan=10 (buffer=600), start=800 is strictly below row 1's top (100),
+  // yet row 1 still covers the entire viewport (1400..2000).
+  const offsets = [0, 100, 2500, 2600, 2700];
+  const { startIdx, endIdx } = calculateVisibleRange(offsets, 1400, 600, 10);
+  expect(startIdx).toBe(1);
+  expect(endIdx).toBeGreaterThan(1);
 });

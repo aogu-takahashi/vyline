@@ -175,28 +175,11 @@ export function useVirtualList<T>({
     setScrollTop(el.scrollTop);
   }, []);
 
-  // 可視ウィンドウを二分探索で算出
+  // 可視ウィンドウを二分探索で算出（先頭が画面外でも下端が可視範囲に掛かる長文行を落とさない）
   const visible = useMemo(() => {
     const el = containerRef.current;
     const viewportH = el?.clientHeight ?? 600;
-    const buffer = overscan * 60;
-    const start = scrollTop - buffer;
-    const end = scrollTop + viewportH + buffer;
-
-    let lo = 0;
-    let hi = offsets.offsets.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >> 1;
-      if (offsets.offsets[mid]! < start) lo = mid + 1;
-      else hi = mid;
-    }
-    const startIdx = lo;
-
-    let endIdx = startIdx;
-    while (endIdx < offsets.offsets.length && offsets.offsets[endIdx]! < end) endIdx++;
-    endIdx = Math.min(endIdx + 1, offsets.offsets.length);
-
-    return { startIdx, endIdx };
+    return calculateVisibleRange(offsets.offsets, scrollTop, viewportH, overscan);
   }, [scrollTop, offsets, overscan]);
 
   const measure = useCallback(
