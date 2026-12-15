@@ -40,13 +40,17 @@ LINK_TMP="${BIN_DIR}/.vyline.$$"
 ln -s -- "$PREFIX/Vyline" "$LINK_TMP"
 mv -f -- "$LINK_TMP" "$BIN_DIR/vyline"
 
+ICON_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/icons/hicolor/128x128/apps"
+mkdir -p -- "$ICON_DIR"
+cp -f -- "$PREFIX/icon.png" "$ICON_DIR/vyline.png"
+
 DESKTOP_TMP="${DESKTOP_DIR}/.vyline.desktop.$$"
 cat > "$DESKTOP_TMP" <<EOF
 [Desktop Entry]
 Name=Vyline
 Comment=LINE third-party client
 Exec=$BIN_DIR/vyline
-Icon=$PREFIX/icon.png
+Icon=vyline
 Terminal=false
 Type=Application
 Categories=Network;Chat;
