@@ -7,6 +7,27 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
  * 高さ未測定の行は estimateHeight で近似する（初回のみ若干のズレが生じる）。
  */
 
+type ScrollDebugEntry = {
+  ts: number;
+  event: string;
+  scrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  keepBottom: boolean;
+  autoInFlight: boolean;
+  detail?: string;
+};
+
+function pushScrollDebug(entry: ScrollDebugEntry) {
+  if (typeof window === "undefined") return;
+  const w = window as unknown as { __vylineScrollDebug?: ScrollDebugEntry[] };
+  if (!w.__vylineScrollDebug) w.__vylineScrollDebug = [];
+  w.__vylineScrollDebug.push(entry);
+  if (w.__vylineScrollDebug.length > 200) {
+    w.__vylineScrollDebug.splice(0, w.__vylineScrollDebug.length - 200);
+  }
+}
+
 export type VirtualRow<T> = {
   key: string;
   item: T;
@@ -68,13 +89,39 @@ export function useVirtualList<T>({
   const anchorRef = useRef<{ key: string; center: boolean } | null>(null);
   const keepBottomRef = useRef(false);
   const autoScrollInFlightRef = useRef(false);
+  const lastScrollTopRef = useRef(0);
+
+  const performAutoScroll = useCallback(
+    (el: HTMLDivElement, top: number, behavior: ScrollBehavior, event: string) => {
+      const clampedTop = Math.max(0, top);
+      autoScrollInFlightRef.current = true;
+      lastScrollTopRef.current = clampedTop;
+      pushScrollDebug({
+        ts: Date.now(),
+        event,
+        scrollTop: clampedTop,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        keepBottom: keepBottomRef.current,
+        autoInFlight: true,
+      });
+      el.scrollTo({ top: clampedTop, behavior });
+      requestAnimationFrame(() => {
+        autoScrollInFlightRef.current = false;
+      });
+    },
+    [],
+  );
 
   const preserveInitialPosition = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
 
     if (keepBottomRef.current && !autoScrollInFlightRef.current) {
-      el.scrollTo({ top: Math.max(0, el.scrollHeight - el.clientHeight), behavior: "auto" });
+      const targetTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (Math.abs(targetTop - el.scrollTop) > 0.5) {
+        performAutoScroll(el, targetTop, "auto", "preserveBottom");
+      }
       return;
     }
 
@@ -87,9 +134,9 @@ export function useVirtualList<T>({
     const desiredTop = anchor.center ? el.clientHeight / 2 : 0;
     const nextTop = Math.max(0, el.scrollTop + rowTop - desiredTop);
     if (Math.abs(nextTop - el.scrollTop) > 0.5) {
-      el.scrollTo({ top: nextTop, behavior: "auto" });
+      performAutoScroll(el, nextTop, "auto", "preserveAnchor");
     }
-  }, []);
+  }, [performAutoScroll]);
 
   const offsets = useMemo(() => {
     const arr: number[] = [];
@@ -103,11 +150,24 @@ export function useVirtualList<T>({
 
   const onScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
     const el = e.currentTarget;
-    // 自動で最下部を維持している最中でも、利用者が上へ動かしたら即座に解除する。
-    // wheel/pointer イベントだけではスクロールバー操作を取りこぼすため、位置差分でも判定する。
+    const prevScrollTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = el.scrollTop;
+    // 自動で最下部を維持している最中でも、利用者が実際に上へ動かしたときだけ解除する。
+    // リンクプレビューや画像の遅延展開で scrollHeight が伸びただけでは scrollTop は減らないため誤解除しない。
     if (keepBottomRef.current && !autoScrollInFlightRef.current) {
       const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      if (el.scrollTop < maxScrollTop - 2) {
+      const movedUp = el.scrollTop < prevScrollTop - 2;
+      if (movedUp && el.scrollTop < maxScrollTop - 2) {
+        pushScrollDebug({
+          ts: Date.now(),
+          event: "cancelKeepBottom:scrollUp",
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          keepBottom: false,
+          autoInFlight: false,
+          detail: `prev=${prevScrollTop} max=${maxScrollTop}`,
+        });
         anchorRef.current = null;
         keepBottomRef.current = false;
       }
@@ -212,7 +272,18 @@ export function useVirtualList<T>({
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
-    const cancelAutoPosition = () => {
+    const cancelAutoPosition = (ev: Event) => {
+      if (keepBottomRef.current || anchorRef.current) {
+        pushScrollDebug({
+          ts: Date.now(),
+          event: `cancelKeepBottom:${ev.type}`,
+          scrollTop: el.scrollTop,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          keepBottom: false,
+          autoInFlight: autoScrollInFlightRef.current,
+        });
+      }
       anchorRef.current = null;
       keepBottomRef.current = false;
     };
@@ -295,22 +366,21 @@ export function useVirtualList<T>({
     [preserveInitialPosition, scrollToKey],
   );
 
-  const scrollToBottom = useCallback((behavior: ScrollBehavior = "auto") => {
-    const el = containerRef.current;
-    if (!el) return;
-    anchorRef.current = null;
-    keepBottomRef.current = true;
-    const scroll = () => {
-      const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-      autoScrollInFlightRef.current = true;
-      el.scrollTo({ top: maxScrollTop, behavior });
-      requestAnimationFrame(() => {
-        autoScrollInFlightRef.current = false;
-      });
-    };
-    scroll();
-    requestAnimationFrame(() => requestAnimationFrame(scroll));
-  }, []);
+  const scrollToBottom = useCallback(
+    (behavior: ScrollBehavior = "auto") => {
+      const el = containerRef.current;
+      if (!el) return;
+      anchorRef.current = null;
+      keepBottomRef.current = true;
+      const scroll = () => {
+        const maxScrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        performAutoScroll(el, maxScrollTop, behavior, "scrollToBottom");
+      };
+      scroll();
+      requestAnimationFrame(() => requestAnimationFrame(scroll));
+    },
+    [performAutoScroll],
+  );
 
   const visibleRows = useMemo(() => rows.slice(visible.startIdx, visible.endIdx), [rows, visible]);
   const topSpacer = offsets.offsets[visible.startIdx] ?? 0;

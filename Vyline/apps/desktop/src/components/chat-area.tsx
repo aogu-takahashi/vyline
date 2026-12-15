@@ -406,13 +406,18 @@ function ChatAreaBase() {
       onScroll(event);
       const el = event.currentTarget;
       nearBottomRef.current = el.scrollHeight - el.clientHeight - el.scrollTop < NEAR_BOTTOM_PX;
-      if (event.currentTarget.scrollTop <= 160 && activeChatId) {
+      if (
+        event.currentTarget.scrollTop <= 160 &&
+        activeChatId &&
+        openedChatRef.current === activeChatId &&
+        !initialChatScrollPending
+      ) {
         window.dispatchEvent(
           new CustomEvent("vyline:load-older-messages", { detail: { chatMid: activeChatId } }),
         );
       }
     },
-    [activeChatId, onScroll],
+    [activeChatId, initialChatScrollPending, onScroll],
   );
 
   const requestOlderMessages = useCallback(() => {
