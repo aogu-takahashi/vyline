@@ -32,6 +32,9 @@ const mediaFailedAt = new TtlCache<true>({
   maxSize: MAX_EPHEMERAL_CACHE_ENTRIES,
 });
 
+/** 同一メディアへの同時リクエストを合流させ、重複ダウンロードと接続消費を防ぐ */
+const inFlightMedia = new Map<string, Promise<{ bytes: Uint8Array; contentType: string }>>();
+
 /** OBS ダウンロードがハングしないよう打ち切る（30s 固まり防止） */
 const MEDIA_OBS_TIMEOUT_MS = Number(process.env.VYLINE_MEDIA_OBS_TIMEOUT_MS ?? 15_000);
 
@@ -175,7 +178,24 @@ async function downloadUrlBytes(
   return { bytes, contentType };
 }
 
-export async function fetchMessageMedia(
+export function fetchMessageMedia(
+  accountId: string,
+  chatMid: string,
+  messageId: string,
+  preview = true,
+): Promise<{ bytes: Uint8Array; contentType: string }> {
+  const inflightKey = `${accountId}:${chatMid}:${messageId}:${preview ? "1" : "0"}`;
+  const existing = inFlightMedia.get(inflightKey);
+  if (existing) return existing;
+
+  const work = fetchMessageMediaInner(accountId, chatMid, messageId, preview).finally(() => {
+    if (inFlightMedia.get(inflightKey) === work) inFlightMedia.delete(inflightKey);
+  });
+  inFlightMedia.set(inflightKey, work);
+  return work;
+}
+
+async function fetchMessageMediaInner(
   accountId: string,
   chatMid: string,
   messageId: string,
@@ -250,7 +270,9 @@ export async function fetchMessageMedia(
     /* ignore */
   }
 
-  return runTalkFetchUrgent(accountId, async () => {
+  // Talk RPC（履歴検索・E2EE 鍵解決）のみ直列ゲート内で行い、
+  // 時間のかかる OBS / E2EE メディア本体の HTTP ダウンロードはゲート外で並列実行する。
+  const resolved = await runTalkFetchUrgent(accountId, async () => {
     await ensureE2EEIdentityCached(client, accountId).catch(() => undefined);
 
     const boxes = await fetchMessageBoxesCached(accountId, client);
@@ -286,51 +308,16 @@ export async function fetchMessageMedia(
     }
 
     if (!found) {
-      log.debug(
-        { messageId, chatMid, hadBox: Boolean(box) },
-        "media message not in history, trying OBS by id",
-      );
-      let fallbackCt = "IMAGE";
-      try {
-        const cached = await getMessages(accountId, chatMid, 200);
-        const hit = cached.find((m) => m.id === messageId);
-        if (hit?.contentType) fallbackCt = hit.contentType;
-      } catch {
-        /* ignore */
-      }
-      try {
-        return await withTimeout(
-          downloadObsMessageBytes(client, messageId, preview, fallbackCt),
-          MEDIA_OBS_TIMEOUT_MS,
-          "obsDownload",
-        );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        // 404 は期限切れ/削除 — 500 連打しない
-        if (msg.includes("404")) {
-          mediaFailedAt.set(failureKey, true);
-          throw new Error(`media expired or unavailable (OBS 404): ${messageId}`);
-        }
-        throw new Error(`message not found in history and OBS fallback failed: ${msg}`);
-      }
+      return { kind: "not_found" as const, hadBox: Boolean(box) };
     }
 
-    // RICH 等: OBS ではなく DOWNLOAD_URL を直接取得（OBS を叩くとハングする）
     const foundMeta = (found.contentMetadata ?? {}) as Record<string, unknown>;
     const foundDl = typeof foundMeta.DOWNLOAD_URL === "string" ? foundMeta.DOWNLOAD_URL : undefined;
-    if (foundDl) {
-      try {
-        return await downloadUrlBytes(foundDl);
-      } catch (err) {
-        log.debug(
-          { messageId, err: err instanceof Error ? err.message : String(err) },
-          "media download_url (RPC path) failed, falling back",
-        );
-      }
-    }
-
     const ct = String(found.contentType ?? "");
-    if (!MEDIA_TYPES.has(ct)) throw new Error(`not a media message: ${ct}`);
+
+    if (!foundDl && !MEDIA_TYPES.has(ct)) {
+      throw new Error(`not a media message: ${ct}`);
+    }
 
     if (found.chunks?.length) {
       try {
@@ -358,51 +345,107 @@ export async function fetchMessageMedia(
       }
     }
 
-    let e2eeFailed = false;
+    return { kind: "found" as const, found, ct, foundDl, gk, groupKeyMissing };
+  });
 
-    const tryDownload = async (): Promise<{ bytes: Uint8Array; contentType: string }> => {
-      // グループ鍵が無い場合はE2EE復号をスキップしてOBSに直行
-      if (found.chunks && !groupKeyMissing) {
-        try {
-          const file = await client.base.obs.downloadMediaByE2EE(found);
-          if (file) {
+  if (resolved.kind === "not_found") {
+    log.debug(
+      { messageId, chatMid, hadBox: resolved.hadBox },
+      "media message not in history, trying OBS by id",
+    );
+    let fallbackCt = "IMAGE";
+    try {
+      const cached = await getMessages(accountId, chatMid, 200);
+      const hit = cached.find((m) => m.id === messageId);
+      if (hit?.contentType) fallbackCt = hit.contentType;
+    } catch {
+      /* ignore */
+    }
+    try {
+      return await withTimeout(
+        downloadObsMessageBytes(client, messageId, preview, fallbackCt),
+        MEDIA_OBS_TIMEOUT_MS,
+        "obsDownload",
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // 404 は期限切れ/削除 — 500 連打しない
+      if (msg.includes("404")) {
+        mediaFailedAt.set(failureKey, true);
+        throw new Error(`media expired or unavailable (OBS 404): ${messageId}`);
+      }
+      throw new Error(`message not found in history and OBS fallback failed: ${msg}`);
+    }
+  }
+
+  const { found, ct, foundDl, gk, groupKeyMissing } = resolved;
+
+  // RICH 等: OBS ではなく DOWNLOAD_URL を直接取得（OBS を叩くとハングする）
+  if (foundDl) {
+    try {
+      return await downloadUrlBytes(foundDl);
+    } catch (err) {
+      log.debug(
+        { messageId, err: err instanceof Error ? err.message : String(err) },
+        "media download_url (RPC path) failed, falling back",
+      );
+    }
+  }
+
+  if (!MEDIA_TYPES.has(ct)) throw new Error(`not a media message: ${ct}`);
+
+  let e2eeFailed = false;
+
+  const tryDownload = async (): Promise<{ bytes: Uint8Array; contentType: string }> => {
+    // グループ鍵が無い場合はE2EE復号をスキップしてOBSに直行
+    if (found.chunks && !groupKeyMissing) {
+      try {
+        const result = await withTimeout(
+          (async () => {
+            const file = await client.base.obs.downloadMediaByE2EE(found);
+            if (!file) return null;
             const ab = await file.arrayBuffer();
             return {
               bytes: new Uint8Array(ab),
               contentType: file.type || guessMediaMime(ct),
             };
-          }
-        } catch (err) {
-          e2eeFailed = true;
-          log.debug({ err, messageId }, "downloadMediaByE2EE failed, trying plain OBS");
-        }
+          })(),
+          MEDIA_OBS_TIMEOUT_MS,
+          "obsE2eeDownload",
+        );
+        if (result) return result;
+      } catch (err) {
+        e2eeFailed = true;
+        log.debug({ err, messageId }, "downloadMediaByE2EE failed, trying plain OBS");
       }
+    }
 
-      return await withTimeout(
-        downloadObsMessageBytes(client, String(found.id), preview, ct),
-        MEDIA_OBS_TIMEOUT_MS,
-        "obsDownload",
-      );
-    };
+    return await withTimeout(
+      downloadObsMessageBytes(client, String(found.id), preview, ct),
+      MEDIA_OBS_TIMEOUT_MS,
+      "obsDownload",
+    );
+  };
 
-    try {
-      return await tryDownload();
-    } catch (err) {
-      // E2EE に失敗していてグループ鍵がある場合のみ鍵クリアしてリトライ
-      // プレーン OBS 失敗のみの場合はリトライ不要（サーバ側の問題）
-      if (gk != null && e2eeFailed) {
+  try {
+    return await tryDownload();
+  } catch (err) {
+    // E2EE に失敗していてグループ鍵がある場合のみ鍵クリアしてリトライ
+    // プレーン OBS 失敗のみの場合はリトライ不要（サーバ側の問題）
+    if (gk != null && e2eeFailed) {
+      await runTalkFetchUrgent(accountId, async () => {
         await client.base.storage.delete(`e2eeGroupKeys:${chatMid}`).catch(() => undefined);
         await client.base.storage.delete(`e2eeGroupKeys:${chatMid}:${gk}`).catch(() => undefined);
         const e2eeKey = e2eeChatCacheKey(accountId, chatMid);
         groupKeyWarm.delete(e2eeKey);
         groupKeyWarmFailed.delete(e2eeKey);
         await ensureGroupKeyById(client, chatMid, gk);
-        return await tryDownload();
-      }
-      mediaFailedAt.set(failureKey, true);
-      throw err;
+      });
+      return await tryDownload();
     }
-  });
+    mediaFailedAt.set(failureKey, true);
+    throw err;
+  }
 }
 
 function guessMediaMime(contentType: string): string {
